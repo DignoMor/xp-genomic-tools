@@ -108,8 +108,7 @@ def test_spec020_forward_tracks_match_fimo_5_5_7(
     assert "FIMO 5.5.7" in result.stderr
 
     args = [
-        os.path.abspath(binary), "--text", "--thresh", "1", "--bgfile",
-        fimo_background,
+        os.path.abspath(binary), "--text", "--thresh", "1", "--no-pgc", "--bgfile", fimo_background,
         "--motif-pseudo", str(pseudocount), "--norc", "motif.meme", "candidate.fa",
     ]
     direct = subprocess.run(args, capture_output=True, text=True, check=True)
@@ -165,6 +164,19 @@ def test_spec020_missing_motif_background_requests_explicit_selection(example):
     assert not list(Path(".").glob("run.*"))
 
 
+def test_spec020_fimo_output_cannot_replace_selected_background(example):
+    background = Path("run.M1.plus.score.npy")
+    frequencies = "A 0.4\nC 0.1\nG 0.2\nT 0.3\n"
+    background.write_text(frequencies)
+    if shutil.which("fimo") is None:
+        pytest.skip("The background collision check requires FIMO on PATH")
+    result = run_cli(*example, "--background", str(background))
+    assert result.returncode != 0
+    assert "FIMO output path collides with an input" in result.stderr
+    assert list(Path(".").glob("run.*")) == [background]
+    assert background.read_text() == frequencies
+
+
 @pytest.mark.parametrize("explicit_binary", [False, True])
 def test_spec020_missing_fimo_executable_fails_before_publication(example, explicit_binary):
     flags = ["--binary", "missing-fimo"] if explicit_binary else []
@@ -195,3 +207,232 @@ def test_spec020_fimo_subprocess_failure_is_reported_before_publication(example,
     assert "exited with code 13" in result.stderr
     assert ("--version" if stage == "version" else "could not read motifs") in result.stderr
     assert not list(Path(".").glob("run.*"))
+
+
+@pytest.fixture
+def fimo_5_5_7():
+    binary = shutil.which("fimo")
+    if binary is None or subprocess.check_output([binary, "--version"], text=True).strip() != "5.5.7":
+        pytest.skip("The direct comparison requires FIMO 5.5.7 on PATH")
+    return binary
+
+
+def test_spec020_collection_manifest_example(example, fimo_5_5_7):
+    Path("candidate.fa").write_text(">candidate_A\nAACGT\n>candidate_B\nAANGT\n")
+
+    result = run_cli(*example)
+    assert result.returncode == 0, result.stderr
+
+    manifest = json.loads(Path("run.manifest.json").read_text())
+    assert manifest["sequence_ids_in_row_order"] == ["candidate_A", "candidate_B"]
+    assert manifest["strands"] == ["plus"]
+    assert manifest["motifs"] == [{
+        "id": "M1",
+        "width": 3,
+        "shape": [2, 5],
+        "expected_windows_per_strand": 3,
+        "tracks": {
+            "plus": {
+                "observed_windows": 3, "score": "run.M1.plus.score.npy",
+                "pvalue": "run.M1.plus.pvalue.npy",
+            },
+        },
+    }]
+    rows = list(csv.DictReader(
+        subprocess.check_output(manifest["fimo"]["argv"], text=True).strip().splitlines(),
+        delimiter="\t",
+    ))
+    assert [(row["sequence_name"], row["start"]) for row in rows] == [
+        ("candidate_A", "1"), ("candidate_A", "2"), ("candidate_A", "3"),
+    ]
+    plus = manifest["motifs"][0]["tracks"]["plus"]
+    for field, key in [("score", "score"), ("p-value", "pvalue")]:
+        expected = [
+            [*[float(row[field]) for row in rows], np.nan, np.nan],
+            [np.nan] * 5,
+        ]
+        np.testing.assert_array_equal(np.load(plus[key]), expected)
+
+
+def test_spec020_collection_preserves_fasta_order_and_meme_motif_widths(example, fimo_5_5_7):
+    Path("candidate.fa").write_text(">chr1:100-105 description\naacgt\n>another\naaNgT\n")
+    widths = [("Z.1", 1), ("A5", 5), ("Y6", 6)]
+    with Path("motif.meme").open("a") as motifs:
+        for name, width in widths:
+            motifs.write(f"\nMOTIF {name} alternate_{name}\n")
+            motifs.write(f"letter-probability matrix: alength= 4 w= {width} nsites= 8 E= 1e-4\n")
+            motifs.write("0.7 0.1 0.1 0.1\n" * width)
+
+    result = run_cli(*example)
+    assert result.returncode == 0, result.stderr
+
+    manifest = json.loads(Path("run.manifest.json").read_text())
+    assert manifest["sequence_ids_in_row_order"] == ["chr1:100-105", "another"]
+    assert [(motif["id"], motif["width"]) for motif in manifest["motifs"]] == [("M1", 3), *widths]
+    direct = subprocess.run(
+        [fimo_5_5_7, "--text", "--thresh", "1", "--no-pgc", "--bgfile", "motif-file",
+         "--motif-pseudo", "0.1", "--norc", "motif.meme", "candidate.fa"],
+        capture_output=True, text=True, check=True,
+    )
+    rows = list(csv.DictReader(direct.stdout.strip().splitlines(), delimiter="\t"))
+    sequence_index = {"chr1:100-105": 0, "another": 1}
+    valid_starts = {
+        "M1": [(0, 0), (0, 1), (0, 2)],
+        "Z.1": [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (1, 0), (1, 1), (1, 3), (1, 4)],
+        "A5": [(0, 0)],
+        "Y6": [],
+    }
+    for motif in manifest["motifs"]:
+        plus = motif["tracks"]["plus"]
+        assert motif["shape"] == [2, 5]
+        assert motif["expected_windows_per_strand"] == plus["observed_windows"] == len(
+            valid_starts[motif["id"]]
+        )
+        motif_rows = {
+            (sequence_index[row["sequence_name"]], int(row["start"]) - 1): row
+            for row in rows if row["motif_id"] == motif["id"]
+        }
+        assert sorted(motif_rows) == valid_starts[motif["id"]]
+        for field, key in [("score", "score"), ("p-value", "pvalue")]:
+            assert plus[key] == f"run.{motif['id']}.plus.{key}.npy"
+            expected = np.full((2, 5), np.nan)
+            for index, row in motif_rows.items():
+                expected[index] = float(row[field])
+            np.testing.assert_array_equal(np.load(plus[key]), expected)
+
+
+def test_spec020_collection_with_no_valid_windows_publishes_nan_tracks(example, fimo_5_5_7):
+    Path("candidate.fa").write_text(">ambiguous\nAANGT\n>all_ambiguous\nNNNNN\n")
+
+    result = run_cli(*example)
+    assert result.returncode == 0, result.stderr
+
+    manifest = json.loads(Path("run.manifest.json").read_text())
+    motif = manifest["motifs"][0]
+    assert motif["expected_windows_per_strand"] == motif["tracks"]["plus"]["observed_windows"] == 0
+    for key in ("score", "pvalue"):
+        track = np.load(motif["tracks"]["plus"][key])
+        assert track.shape == (2, 5)
+        assert np.isnan(track).all()
+
+
+def test_spec020_uracil_windows_are_nan_even_when_fimo_emits_rows(example, fimo_5_5_7):
+    Path("candidate.fa").write_text(">partial\nAUCGT\n>no_valid\naaugt\n")
+
+    result = run_cli(*example)
+    assert result.returncode == 0, result.stderr
+
+    manifest = json.loads(Path("run.manifest.json").read_text())
+    motif = manifest["motifs"][0]
+    assert motif["expected_windows_per_strand"] == motif["tracks"]["plus"]["observed_windows"] == 1
+    direct = subprocess.run(manifest["fimo"]["argv"], capture_output=True, text=True, check=True)
+    rows = list(csv.DictReader(direct.stdout.strip().splitlines(), delimiter="\t"))
+    assert len(rows) == 6
+    cgt = next(row for row in rows if row["matched_sequence"] == "CGT")
+    for field, key in [("score", "score"), ("p-value", "pvalue")]:
+        expected = [[np.nan, np.nan, float(cgt[field]), np.nan, np.nan], [np.nan] * 5]
+        np.testing.assert_array_equal(np.load(motif["tracks"]["plus"][key]), expected)
+
+
+_FIMO_HEADER = (
+    "motif_id\tmotif_alt_id\tsequence_name\tstart\tstop\t"
+    "strand\tscore\tp-value\tq-value\tmatched_sequence\n"
+)
+_FIMO_ROWS = [
+    "M1\t\tcandidate_A\t1\t3\t+\t-1.11847\t0.578\t\tAAC",
+    "M1\t\tcandidate_A\t2\t4\t+\t4.225\t0.0156\t\tACG",
+    "M1\t\tcandidate_A\t3\t5\t+\t-3.85714\t1\t\tCGT",
+]
+
+
+def write_fimo_with_output(output):
+    binary = Path("test-fimo")
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('5.5.7')\n"
+        "else:\n"
+        f"    sys.stdout.write({output!r})\n"
+    )
+    binary.chmod(0o755)
+    return binary.name
+
+
+@pytest.mark.parametrize(("output", "diagnostic"), [
+    ("", "missing its text header"),
+    ("bad header\n", "Unexpected FIMO output header"),
+    (_FIMO_HEADER + "\n".join(_FIMO_ROWS[:2]), "Incomplete FIMO output"),
+    (_FIMO_HEADER + "\n".join([*_FIMO_ROWS[:2], _FIMO_ROWS[1]]), "Duplicate FIMO window"),
+    (_FIMO_HEADER + "M1\tcandidate_A\t1", "Malformed FIMO output row"),
+    (_FIMO_HEADER + _FIMO_ROWS[0].replace("\tAAC", "\t"), "Malformed FIMO output row"),
+    (_FIMO_HEADER + _FIMO_ROWS[0].replace("M1", "missing"), "Unexpected motif"),
+    (_FIMO_HEADER + _FIMO_ROWS[0].replace("candidate_A", "missing"), "Unexpected motif"),
+    (_FIMO_HEADER + _FIMO_ROWS[0].replace("\t+\t", "\t-\t"), "Unexpected motif"),
+    (_FIMO_HEADER + _FIMO_ROWS[0].replace("\t1\t3", "\t0\t2"), "Invalid FIMO coordinates"),
+    (_FIMO_HEADER + _FIMO_ROWS[0].replace("\t1\t3", "\t1\t4"), "Invalid FIMO coordinates"),
+    (_FIMO_HEADER + _FIMO_ROWS[0].replace("\t1\t3", "\t4\t6"), "Invalid FIMO coordinates"),
+    (_FIMO_HEADER + _FIMO_ROWS[0].replace("\t1\t3", "\tone\t3"), "Invalid FIMO coordinates"),
+    (_FIMO_HEADER + _FIMO_ROWS[0].replace("-1.11847", "NaN"), "Invalid FIMO score or p-value"),
+    (_FIMO_HEADER + _FIMO_ROWS[0].replace("0.578", "1.1"), "Invalid FIMO score or p-value"),
+    (_FIMO_HEADER + _FIMO_ROWS[0].replace("0.578", "unknown"), "Invalid FIMO score or p-value"),
+])
+def test_spec020_invalid_fimo_output_fails_before_publication(example, output, diagnostic):
+    binary = write_fimo_with_output(output)
+    Path("run.manifest.json").write_text("previous manifest\n")
+    Path("run.M1.plus.score.npy").write_bytes(b"previous score track")
+
+    result = run_cli(*example, "--binary", binary)
+
+    assert result.returncode != 0
+    assert diagnostic in result.stderr
+    assert Path("run.manifest.json").read_text() == "previous manifest\n"
+    assert Path("run.M1.plus.score.npy").read_bytes() == b"previous score track"
+    assert not Path("run.M1.plus.pvalue.npy").exists()
+
+
+def test_spec020_ambiguous_hit_cannot_replace_a_missing_valid_window(example):
+    Path("candidate.fa").write_text(">candidate_A\nAACGT\n>candidate_B\nAANGT\n")
+    ambiguous = _FIMO_ROWS[2].replace("candidate_A", "candidate_B").replace("CGT", "NGT")
+    binary = write_fimo_with_output(_FIMO_HEADER + "\n".join([*_FIMO_ROWS[:2], ambiguous]))
+
+    result = run_cli(*example, "--binary", binary)
+
+    assert result.returncode != 0
+    assert "Unexpected FIMO hit at an ambiguous window" in result.stderr
+    assert not list(Path(".").glob("run.*"))
+
+
+@pytest.mark.parametrize(("fasta", "motif_id", "diagnostic"), [
+    (">one\nAACGT\n>two\nAANG\n", "M1", "equal-length FASTA"),
+    (">one description\nAACGT\n>one other description\nAANGT\n", "M1", "unique FASTA sequence IDs"),
+    (">candidate_A\nAACGT\n", "unsafe/name", "must not contain path separators"),
+])
+def test_spec020_collection_rejects_invalid_input_before_starting_fimo(
+    example, fasta, motif_id, diagnostic,
+):
+    Path("candidate.fa").write_text(fasta)
+    motif_path = Path("motif.meme")
+    motif_path.write_text(motif_path.read_text().replace("MOTIF M1", f"MOTIF {motif_id}"))
+
+    result = run_cli(*example, "--binary", "must-not-execute")
+
+    assert result.returncode != 0
+    assert diagnostic in result.stderr
+    assert not list(Path(".").glob("run.*"))
+
+
+def test_spec020_output_filename_cannot_replace_input_fasta(example):
+    binary = write_fimo_with_output(_FIMO_HEADER + "\n".join(_FIMO_ROWS))
+    path = Path("run.M1.plus.score.npy")
+    original_fasta = Path("candidate.fa").read_bytes()
+    Path("candidate.fa").rename(path)
+    example[example.index("--fasta") + 1] = str(path)
+
+    result = run_cli(*example, "--binary", binary)
+
+    assert result.returncode != 0
+    assert "FIMO output path collides with an input" in result.stderr
+    assert path.read_bytes() == original_fasta
+    assert not Path("run.manifest.json").exists()
+    assert not Path("run.M1.plus.pvalue.npy").exists()

@@ -98,7 +98,7 @@ def _fimo_background(selection, meme):
     return str(path), "file", frequencies
 
 
-def _scan_fimo(argv, sequence_rows, motif_widths, shape):
+def _scan_fimo(argv, sequence_rows, motif_widths, shape, invalid_prefix):
     # Spool stderr separately so diagnostics never block the stdout stream.
     with tempfile.TemporaryFile(mode="w+t") as diagnostics:
         try:
@@ -111,7 +111,9 @@ def _scan_fimo(argv, sequence_rows, motif_widths, shape):
         with process:
             output_error = None
             try:
-                result = _collect_tracks(process.stdout, sequence_rows, motif_widths, shape)
+                result = _collect_tracks(
+                    process.stdout, sequence_rows, motif_widths, shape, invalid_prefix,
+                )
             except ValueError as exc:
                 output_error = exc
                 # Let FIMO finish and report its exit code even if output is malformed.
@@ -129,7 +131,7 @@ def _scan_fimo(argv, sequence_rows, motif_widths, shape):
             return result
 
 
-def _collect_tracks(rows, sequence_rows, motif_widths, shape):
+def _collect_tracks(rows, sequence_rows, motif_widths, shape, invalid_prefix):
     tracks = {
         motif: (np.full(shape, np.nan), np.full(shape, np.nan)) for motif in motif_widths
     }
@@ -147,17 +149,30 @@ def _collect_tracks(rows, sequence_rows, motif_widths, shape):
         if len(fields) != len(_FIMO_COLUMNS):
             raise ValueError(f"Malformed FIMO output row: {line.strip()!r}")
 
-        motif, _, sequence, start, stop, strand, score, pvalue, _, _ = fields
+        motif, _, sequence, start, stop, strand, score, pvalue, _, matched = fields
         if motif not in motif_widths or sequence not in sequence_rows or strand != "+":
             raise ValueError(f"Unexpected motif, sequence or strand in FIMO row: {line.strip()!r}")
-        start, stop = int(start) - 1, int(stop)
-        score, pvalue = float(score), float(pvalue)
+        try:
+            start, stop = int(start) - 1, int(stop)
+        except ValueError as exc:
+            raise ValueError(f"Invalid FIMO coordinates: {line.strip()!r}") from exc
         if start < 0 or stop > shape[1] or stop - start != motif_widths[motif]:
             raise ValueError(f"Invalid FIMO coordinates: {line.strip()!r}")
+        if len(matched) != motif_widths[motif]:
+            raise ValueError(f"Malformed FIMO output row: {line.strip()!r}")
+        try:
+            score, pvalue = float(score), float(pvalue)
+        except ValueError as exc:
+            raise ValueError(f"Invalid FIMO score or p-value: {line.strip()!r}") from exc
         if not math.isfinite(score) or not 0 <= pvalue <= 1:
             raise ValueError(f"Invalid FIMO score or p-value: {line.strip()!r}")
 
-        row = sequence_rows[sequence]
+        row, bases = sequence_rows[sequence]
+        if invalid_prefix[row, stop] != invalid_prefix[row, start]:
+            # FIMO treats U as T. Exclude those hits from DNA-only tracks.
+            if all(base in "ACGTUacgtu" for base in bases[start:stop]):
+                continue
+            raise ValueError(f"Unexpected FIMO hit at an ambiguous window: {line.strip()!r}")
         score_track, pvalue_track = tracks[motif]
         if not np.isnan(score_track[row, start]):
             raise ValueError(f"Duplicate FIMO window: {line.strip()!r}")
@@ -165,9 +180,14 @@ def _collect_tracks(rows, sequence_rows, motif_widths, shape):
         pvalue_track[row, start] = pvalue
         observed[motif] += 1
 
-    if not header_seen:
+    expected = {
+        motif: np.count_nonzero(invalid_prefix[:, width:] == invalid_prefix[:, :-width])
+        for motif, width in motif_widths.items()
+    }
+    # FIMO 5.5.7 emits its header only when it emits its first hit.
+    if not header_seen and any(expected.values()):
         raise ValueError("FIMO output is missing its text header.")
-    return tracks, observed
+    return tracks, observed, expected
 
 
 def main(args):
@@ -197,16 +217,24 @@ def main(args):
         raise ValueError("MEME motif IDs must not contain path separators.")
 
     background_arg, background_source, input_frequencies = _fimo_background(args.background, meme)
+    sequences = collection.get_all_region_seqs()
+    # Prefix counts let each row check for non-ACGT bases in constant time.
+    invalid_prefix = np.zeros((shape[0], sequence_length + 1), dtype=int)
+    for seq, prefix in zip(sequences, invalid_prefix):
+        invalid = np.fromiter((base not in "ACGTacgt" for base in seq), dtype=bool, count=sequence_length)
+        np.cumsum(invalid, out=prefix[1:])
+
     binary = _fimo_executable(args.binary)
     version = _fimo_version(binary)
     print(f"FIMO {version}", file=sys.stderr)
     argv = [
-        binary, "--text", "--thresh", "1", "--bgfile", background_arg,
+        binary, "--text", "--thresh", "1", "--no-pgc", "--bgfile", background_arg,
         "--motif-pseudo", str(motif_pseudocount), "--norc", args.motif_file, args.fasta,
     ]
-    tracks, observed = _scan_fimo(
-        argv, {seq: index for index, seq in enumerate(sequence_ids)}, motifs, shape,
-    )
+    sequence_rows = {
+        name: (row, seq) for row, (name, seq) in enumerate(zip(sequence_ids, sequences))
+    }
+    tracks, observed, expected_windows = _scan_fimo(argv, sequence_rows, motifs, shape, invalid_prefix)
 
     output_header = Path(args.output_header)
     manifest = {
@@ -225,7 +253,7 @@ def main(args):
     }
     output_tracks = {}
     for motif, width in motifs.items():
-        expected = len(sequence_ids) * max(sequence_length - width + 1, 0)
+        expected = expected_windows[motif]
         if observed[motif] != expected:
             raise ValueError(
                 f"Incomplete FIMO output for motif {motif!r}: "
@@ -246,14 +274,22 @@ def main(args):
 
     manifest_name = f"{output_header.name}.manifest.json"
     publication_order = (*output_tracks, manifest_name)
+    input_paths = {Path(path).resolve() for path in (args.fasta, args.motif_file, binary)}
+    if background_source == "file":
+        input_paths.add(Path(background_arg).resolve())
     for name in publication_order:
-        if (output_header.parent / name).is_dir():
-            raise IsADirectoryError(f"FIMO output path is a directory: {output_header.parent / name}")
+        target = output_header.parent / name
+        if target.resolve() in input_paths:
+            raise ValueError(f"FIMO output path collides with an input: {target}")
+        if target.is_dir():
+            raise IsADirectoryError(f"FIMO output path is a directory: {target}")
 
     with tempfile.TemporaryDirectory(dir=output_header.parent) as directory:
         staging = Path(directory)
         for name, track in output_tracks.items():
-            np.save(staging / name, track)
-        (staging / manifest_name).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            with (staging / name).open("xb") as output:
+                np.save(output, track)
+        with (staging / manifest_name).open("x", encoding="utf-8") as output:
+            output.write(json.dumps(manifest, indent=2) + "\n")
         for name in publication_order:
             (staging / name).replace(output_header.parent / name)
