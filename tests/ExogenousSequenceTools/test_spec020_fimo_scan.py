@@ -217,15 +217,15 @@ def fimo_5_5_7():
     return binary
 
 
-def test_spec020_collection_manifest_example(example, fimo_5_5_7):
+def test_spec020_both_strand_tracks_and_manifest_match_fimo_5_5_7(example, fimo_5_5_7):
     Path("candidate.fa").write_text(">candidate_A\nAACGT\n>candidate_B\nAANGT\n")
 
-    result = run_cli(*example)
+    result = run_cli(*example, "--reverse_complement", "true")
     assert result.returncode == 0, result.stderr
 
     manifest = json.loads(Path("run.manifest.json").read_text())
     assert manifest["sequence_ids_in_row_order"] == ["candidate_A", "candidate_B"]
-    assert manifest["strands"] == ["plus"]
+    assert manifest["strands"] == ["plus", "minus"]
     assert manifest["motifs"] == [{
         "id": "M1",
         "width": 3,
@@ -236,22 +236,36 @@ def test_spec020_collection_manifest_example(example, fimo_5_5_7):
                 "observed_windows": 3, "score": "run.M1.plus.score.npy",
                 "pvalue": "run.M1.plus.pvalue.npy",
             },
+            "minus": {
+                "observed_windows": 3, "score": "run.M1.minus.score.npy",
+                "pvalue": "run.M1.minus.pvalue.npy",
+            },
         },
     }]
-    rows = list(csv.DictReader(
-        subprocess.check_output(manifest["fimo"]["argv"], text=True).strip().splitlines(),
-        delimiter="\t",
-    ))
-    assert [(row["sequence_name"], row["start"]) for row in rows] == [
-        ("candidate_A", "1"), ("candidate_A", "2"), ("candidate_A", "3"),
+    direct_argv = [
+        fimo_5_5_7, "--text", "--thresh", "1", "--no-pgc", "--bgfile", "motif-file",
+        "--motif-pseudo", "0.1", "motif.meme", "candidate.fa",
     ]
-    plus = manifest["motifs"][0]["tracks"]["plus"]
-    for field, key in [("score", "score"), ("p-value", "pvalue")]:
-        expected = [
-            [*[float(row[field]) for row in rows], np.nan, np.nan],
-            [np.nan] * 5,
+    assert manifest["fimo"] == {"version": "5.5.7", "argv": direct_argv}
+    direct = subprocess.run(direct_argv, capture_output=True, text=True, check=True)
+    rows = list(csv.DictReader(direct.stdout.strip().splitlines(), delimiter="\t"))
+    assert len(rows) == 6
+    for strand, label in [("plus", "+"), ("minus", "-")]:
+        strand_rows = sorted(
+            (row for row in rows if row["strand"] == label),
+            key=lambda row: int(row["start"]),
+        )
+        assert [(row["sequence_name"], row["start"], row["stop"]) for row in strand_rows] == [
+            ("candidate_A", "1", "3"), ("candidate_A", "2", "4"), ("candidate_A", "3", "5"),
         ]
-        np.testing.assert_array_equal(np.load(plus[key]), expected)
+        filenames = manifest["motifs"][0]["tracks"][strand]
+        for field, key in [("score", "score"), ("p-value", "pvalue")]:
+            expected = [
+                [*[float(row[field]) for row in strand_rows], np.nan, np.nan],
+                [np.nan] * 5,
+            ]
+            np.testing.assert_array_equal(np.load(filenames[key]), expected)
+    assert len(list(Path(".").glob("run.*.npy"))) == 4
 
 
 def test_spec020_collection_preserves_fasta_order_and_meme_motif_widths(example, fimo_5_5_7):
@@ -389,6 +403,23 @@ def test_spec020_invalid_fimo_output_fails_before_publication(example, output, d
     assert Path("run.manifest.json").read_text() == "previous manifest\n"
     assert Path("run.M1.plus.score.npy").read_bytes() == b"previous score track"
     assert not Path("run.M1.plus.pvalue.npy").exists()
+
+
+def test_spec020_missing_minus_rows_fail_before_publication(example):
+    minus_row = "M1\t\tcandidate_A\t3\t5\t-\t4.4216\t0.0156\t\tACG"
+    binary = write_fimo_with_output(_FIMO_HEADER + "\n".join([*_FIMO_ROWS, minus_row]))
+    previous = Path("run.M1.minus.score.npy")
+    previous.write_bytes(b"previous score track")
+
+    result = run_cli(*example, "--binary", binary, "--reverse_complement", "true")
+
+    assert result.returncode != 0
+    assert (
+        "Incomplete FIMO output for motif 'M1', minus strand: expected 3 windows, observed 1."
+        in result.stderr
+    )
+    assert list(Path(".").glob("run.*")) == [previous]
+    assert previous.read_bytes() == b"previous score track"
 
 
 def test_spec020_ambiguous_hit_cannot_replace_a_missing_valid_window(example):

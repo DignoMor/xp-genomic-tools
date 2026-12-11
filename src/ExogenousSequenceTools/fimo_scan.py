@@ -22,7 +22,7 @@ def set_parser(parser):
     parser.add_argument("--binary", help="Path to the FIMO executable (default: fimo on PATH).")
     parser.add_argument(
         "--reverse_complement", type=str2bool, default=False,
-        help="Use false for a forward-only scan (default: false).",
+        help="Scan both strands with true, or forward only with false (default: false).",
     )
     parser.add_argument(
         "--background", default="motif_file",
@@ -98,7 +98,7 @@ def _fimo_background(selection, meme):
     return str(path), "file", frequencies
 
 
-def _scan_fimo(argv, sequence_rows, motif_widths, shape, invalid_prefix):
+def _scan_fimo(argv, sequence_rows, motif_widths, strands, shape, invalid_prefix):
     # Spool stderr separately so diagnostics never block the stdout stream.
     with tempfile.TemporaryFile(mode="w+t") as diagnostics:
         try:
@@ -112,7 +112,7 @@ def _scan_fimo(argv, sequence_rows, motif_widths, shape, invalid_prefix):
             output_error = None
             try:
                 result = _collect_tracks(
-                    process.stdout, sequence_rows, motif_widths, shape, invalid_prefix,
+                    process.stdout, sequence_rows, motif_widths, strands, shape, invalid_prefix,
                 )
             except ValueError as exc:
                 output_error = exc
@@ -131,11 +131,12 @@ def _scan_fimo(argv, sequence_rows, motif_widths, shape, invalid_prefix):
             return result
 
 
-def _collect_tracks(rows, sequence_rows, motif_widths, shape, invalid_prefix):
+def _collect_tracks(rows, sequence_rows, motif_widths, strands, shape, invalid_prefix):
     tracks = {
-        motif: (np.full(shape, np.nan), np.full(shape, np.nan)) for motif in motif_widths
+        (motif, strand): (np.full(shape, np.nan), np.full(shape, np.nan))
+        for motif in motif_widths for strand in strands
     }
-    observed = dict.fromkeys(motif_widths, 0)
+    observed = dict.fromkeys(tracks, 0)
     header_seen = False
     for line in rows:
         fields = line.rstrip("\r\n").split("\t")
@@ -150,7 +151,7 @@ def _collect_tracks(rows, sequence_rows, motif_widths, shape, invalid_prefix):
             raise ValueError(f"Malformed FIMO output row: {line.strip()!r}")
 
         motif, _, sequence, start, stop, strand, score, pvalue, _, matched = fields
-        if motif not in motif_widths or sequence not in sequence_rows or strand != "+":
+        if (motif, strand) not in tracks or sequence not in sequence_rows:
             raise ValueError(f"Unexpected motif, sequence or strand in FIMO row: {line.strip()!r}")
         try:
             start, stop = int(start) - 1, int(stop)
@@ -173,12 +174,12 @@ def _collect_tracks(rows, sequence_rows, motif_widths, shape, invalid_prefix):
             if all(base in "ACGTUacgtu" for base in bases[start:stop]):
                 continue
             raise ValueError(f"Unexpected FIMO hit at an ambiguous window: {line.strip()!r}")
-        score_track, pvalue_track = tracks[motif]
+        score_track, pvalue_track = tracks[motif, strand]
         if not np.isnan(score_track[row, start]):
             raise ValueError(f"Duplicate FIMO window: {line.strip()!r}")
         score_track[row, start] = score
         pvalue_track[row, start] = pvalue
-        observed[motif] += 1
+        observed[motif, strand] += 1
 
     expected = {
         motif: np.count_nonzero(invalid_prefix[:, width:] == invalid_prefix[:, :-width])
@@ -191,8 +192,6 @@ def _collect_tracks(rows, sequence_rows, motif_widths, shape, invalid_prefix):
 
 
 def main(args):
-    if args.reverse_complement:
-        raise ValueError("fimo_scan currently requires --reverse_complement false.")
     motif_pseudocount = args.motif_pseudocount
     if not math.isfinite(motif_pseudocount) or motif_pseudocount < 0:
         raise ValueError("--motif_pseudocount must be finite and nonnegative.")
@@ -229,12 +228,20 @@ def main(args):
     print(f"FIMO {version}", file=sys.stderr)
     argv = [
         binary, "--text", "--thresh", "1", "--no-pgc", "--bgfile", background_arg,
-        "--motif-pseudo", str(motif_pseudocount), "--norc", args.motif_file, args.fasta,
+        "--motif-pseudo", str(motif_pseudocount),
     ]
+    strands = {"+": "plus"}
+    if args.reverse_complement:
+        strands["-"] = "minus"
+    else:
+        argv.append("--norc")
+    argv.extend((args.motif_file, args.fasta))
     sequence_rows = {
         name: (row, seq) for row, (name, seq) in enumerate(zip(sequence_ids, sequences))
     }
-    tracks, observed, expected_windows = _scan_fimo(argv, sequence_rows, motifs, shape, invalid_prefix)
+    tracks, observed, expected_windows = _scan_fimo(
+        argv, sequence_rows, motifs, strands, shape, invalid_prefix,
+    )
 
     output_header = Path(args.output_header)
     manifest = {
@@ -245,7 +252,7 @@ def main(args):
             "input_frequencies": input_frequencies,
         },
         "motif_pseudocount": motif_pseudocount,
-        "strands": ["plus"],
+        "strands": list(strands.values()),
         "sequence_length": sequence_length,
         "sequence_ids_in_row_order": sequence_ids,
         "position_axis": "zero_based_window_start",
@@ -254,22 +261,26 @@ def main(args):
     output_tracks = {}
     for motif, width in motifs.items():
         expected = expected_windows[motif]
-        if observed[motif] != expected:
-            raise ValueError(
-                f"Incomplete FIMO output for motif {motif!r}: "
-                f"expected {expected} windows, observed {observed[motif]}."
-            )
-        stem = f"{output_header.name}.{motif}.plus"
-        score_name, pvalue_name = f"{stem}.score.npy", f"{stem}.pvalue.npy"
-        output_tracks[score_name], output_tracks[pvalue_name] = tracks[motif]
+        motif_tracks = {}
+        for strand, label in strands.items():
+            observed_windows = observed[motif, strand]
+            if observed_windows != expected:
+                raise ValueError(
+                    f"Incomplete FIMO output for motif {motif!r}, {label} strand: "
+                    f"expected {expected} windows, observed {observed_windows}."
+                )
+            stem = f"{output_header.name}.{motif}.{label}"
+            score_name, pvalue_name = f"{stem}.score.npy", f"{stem}.pvalue.npy"
+            output_tracks[score_name], output_tracks[pvalue_name] = tracks[motif, strand]
+            motif_tracks[label] = {
+                "observed_windows": observed_windows, "score": score_name, "pvalue": pvalue_name,
+            }
         manifest["motifs"].append({
             "id": motif,
             "width": width,
             "shape": shape,
             "expected_windows_per_strand": expected,
-            "tracks": {
-                "plus": {"observed_windows": observed[motif], "score": score_name, "pvalue": pvalue_name},
-            },
+            "tracks": motif_tracks,
         })
 
     manifest_name = f"{output_header.name}.manifest.json"
