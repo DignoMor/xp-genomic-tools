@@ -70,6 +70,39 @@ def test_parse_vendored_meme_subset():
     np.testing.assert_allclose(mm.get_motif_pwm("SPEC_TINY"), EXPECTED_PWM, atol=1e-6)
 
 
+@pytest.mark.parametrize(
+    ("frequency_line", "expected"),
+    [(None, None), ("A 0.4 C 0.1 G 0.2 T 0.3", [0.4, 0.1, 0.2, 0.3])],
+)
+def test_optional_background_reports_declared_frequencies_or_none(tmp_path, frequency_line, expected):
+    header = VALID_MEME_HEADER.partition("Background letter frequencies")[0]
+    if frequency_line is not None:
+        header += f"Background letter frequencies\n{frequency_line}\n\n"
+    path = _write_meme(tmp_path, header + _motif_block())
+
+    motifs = MemeMotif(str(path), require_background=False)
+
+    assert motifs.get_bg_freq() == expected
+    assert motifs.get_motif_list() == ["SPEC_TINY"]
+    np.testing.assert_allclose(motifs.get_motif_pwm("SPEC_TINY"), EXPECTED_PWM)
+
+
+def test_background_is_required_by_default(tmp_path):
+    header = VALID_MEME_HEADER.partition("Background letter frequencies")[0]
+    path = _write_meme(tmp_path, header + _motif_block())
+
+    with pytest.raises(ValueError, match="Background letter frequencies"):
+        MemeMotif(str(path))
+
+
+def test_optional_background_still_validates_a_declared_frequency_line(tmp_path):
+    header = VALID_MEME_HEADER.replace("A 0.25", "A 0.75")
+    path = _write_meme(tmp_path, header + _motif_block())
+
+    with pytest.raises(ValueError, match="Background frequencies must sum to 1"):
+        MemeMotif(str(path), require_background=False)
+
+
 def test_write_read_round_trip(tmp_path):
     mm = MemeMotif(str(TINY_MEME))
     out = tmp_path / "roundtrip.meme"

@@ -1,5 +1,6 @@
 """Export positional motif tracks from the FIMO executable."""
 
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
@@ -38,6 +39,16 @@ _FIMO_COLUMNS = (
     "motif_id", "motif_alt_id", "sequence_name", "start", "stop",
     "strand", "score", "p-value", "q-value", "matched_sequence",
 )
+_FIMO_DNA_COMPLEMENT = str.maketrans("ACGTU", "TGCAA")
+
+
+@dataclass(frozen=True)
+class _ScanLayout:
+    sequence_rows: dict[str, tuple[int, str]]
+    motif_widths: dict[str, int]
+    strands: dict[str, str]
+    shape: tuple[int, int]
+    invalid_prefix: np.ndarray
 
 
 def _fimo_executable(binary):
@@ -98,7 +109,7 @@ def _fimo_background(selection, meme):
     return str(path), "file", frequencies
 
 
-def _scan_fimo(argv, sequence_rows, motif_widths, strands, shape, invalid_prefix):
+def _scan_fimo(argv, layout):
     # Spool stderr separately so diagnostics never block the stdout stream.
     with tempfile.TemporaryFile(mode="w+t") as diagnostics:
         try:
@@ -111,9 +122,7 @@ def _scan_fimo(argv, sequence_rows, motif_widths, strands, shape, invalid_prefix
         with process:
             output_error = None
             try:
-                result = _collect_tracks(
-                    process.stdout, sequence_rows, motif_widths, strands, shape, invalid_prefix,
-                )
+                result = _collect_tracks(process.stdout, layout)
             except ValueError as exc:
                 output_error = exc
                 # Let FIMO finish and report its exit code even if output is malformed.
@@ -131,12 +140,13 @@ def _scan_fimo(argv, sequence_rows, motif_widths, strands, shape, invalid_prefix
             return result
 
 
-def _collect_tracks(rows, sequence_rows, motif_widths, strands, shape, invalid_prefix):
+def _collect_tracks(rows, layout):
     tracks = {
-        (motif, strand): (np.full(shape, np.nan), np.full(shape, np.nan))
-        for motif in motif_widths for strand in strands
+        (motif, strand): (np.full(layout.shape, np.nan), np.full(layout.shape, np.nan))
+        for motif in layout.motif_widths for strand in layout.strands
     }
     observed = dict.fromkeys(tracks, 0)
+    discarded = set()
     header_seen = False
     for line in rows:
         fields = line.rstrip("\r\n").split("\t")
@@ -151,15 +161,16 @@ def _collect_tracks(rows, sequence_rows, motif_widths, strands, shape, invalid_p
             raise ValueError(f"Malformed FIMO output row: {line.strip()!r}")
 
         motif, _, sequence, start, stop, strand, score, pvalue, _, matched = fields
-        if (motif, strand) not in tracks or sequence not in sequence_rows:
+        if (motif, strand) not in tracks or sequence not in layout.sequence_rows:
             raise ValueError(f"Unexpected motif, sequence or strand in FIMO row: {line.strip()!r}")
         try:
             start, stop = int(start) - 1, int(stop)
         except ValueError as exc:
             raise ValueError(f"Invalid FIMO coordinates: {line.strip()!r}") from exc
-        if start < 0 or stop > shape[1] or stop - start != motif_widths[motif]:
+        width = layout.motif_widths[motif]
+        if start < 0 or stop > layout.shape[1] or stop - start != width:
             raise ValueError(f"Invalid FIMO coordinates: {line.strip()!r}")
-        if len(matched) != motif_widths[motif]:
+        if len(matched) != width:
             raise ValueError(f"Malformed FIMO output row: {line.strip()!r}")
         try:
             score, pvalue = float(score), float(pvalue)
@@ -168,12 +179,23 @@ def _collect_tracks(rows, sequence_rows, motif_widths, strands, shape, invalid_p
         if not math.isfinite(score) or not 0 <= pvalue <= 1:
             raise ValueError(f"Invalid FIMO score or p-value: {line.strip()!r}")
 
-        row, bases = sequence_rows[sequence]
-        if invalid_prefix[row, stop] != invalid_prefix[row, start]:
-            # FIMO treats U as T. Exclude those hits from DNA-only tracks.
-            if all(base in "ACGTUacgtu" for base in bases[start:stop]):
-                continue
+        row, bases = layout.sequence_rows[sequence]
+        window = bases[start:stop].upper()
+        prefix = layout.invalid_prefix[row]
+        is_valid_window = prefix[stop] == prefix[start]
+        if not is_valid_window and any(base not in "ACGTU" for base in window):
             raise ValueError(f"Unexpected FIMO hit at an ambiguous window: {line.strip()!r}")
+        # FIMO reports the forward substring and complements U to A on the minus strand.
+        oriented_window = window if strand == "+" else window.translate(_FIMO_DNA_COMPLEMENT)[::-1]
+        if matched.upper() != oriented_window:
+            raise ValueError(f"FIMO matched_sequence disagrees with the FASTA window: {line.strip()!r}")
+        if not is_valid_window:
+            # FIMO scores U as T. Leave those positions NaN in DNA-only tracks.
+            key = (motif, strand, row, start)
+            if key in discarded:
+                raise ValueError(f"Duplicate FIMO window: {line.strip()!r}")
+            discarded.add(key)
+            continue
         score_track, pvalue_track = tracks[motif, strand]
         if not np.isnan(score_track[row, start]):
             raise ValueError(f"Duplicate FIMO window: {line.strip()!r}")
@@ -181,9 +203,10 @@ def _collect_tracks(rows, sequence_rows, motif_widths, strands, shape, invalid_p
         pvalue_track[row, start] = pvalue
         observed[motif, strand] += 1
 
+    invalid_prefix = layout.invalid_prefix
     expected = {
         motif: np.count_nonzero(invalid_prefix[:, width:] == invalid_prefix[:, :-width])
-        for motif, width in motif_widths.items()
+        for motif, width in layout.motif_widths.items()
     }
     # FIMO 5.5.7 emits its header only when it emits its first hit.
     if not header_seen and any(expected.values()):
@@ -239,9 +262,14 @@ def main(args):
     sequence_rows = {
         name: (row, seq) for row, (name, seq) in enumerate(zip(sequence_ids, sequences))
     }
-    tracks, observed, expected_windows = _scan_fimo(
-        argv, sequence_rows, motifs, strands, shape, invalid_prefix,
+    layout = _ScanLayout(
+        sequence_rows=sequence_rows,
+        motif_widths=motifs,
+        strands=strands,
+        shape=shape,
+        invalid_prefix=invalid_prefix,
     )
+    tracks, observed, expected_windows = _scan_fimo(argv, layout)
 
     output_header = Path(args.output_header)
     manifest = {
