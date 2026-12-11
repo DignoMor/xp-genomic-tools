@@ -13,6 +13,7 @@ import pytest
 
 
 SRC_ROOT = Path(__file__).resolve().parents[2] / "src"
+MOTIF_BACKGROUND = "Background letter frequencies\nA 0.25 C 0.25 G 0.25 T 0.25\n"
 
 
 @pytest.fixture
@@ -57,8 +58,20 @@ def test_spec016_fimo_scan_requires_paths(example, required):
     assert f"the following arguments are required: {required}" in result.stderr
 
 
-@pytest.mark.parametrize("explicit_forward", [False, True])
-def test_spec020_forward_tracks_match_fimo_5_5_7(example, explicit_forward):
+@pytest.mark.parametrize(
+    "explicit_forward,background,pseudocount,has_motif_background",
+    [
+        (False, "motif_file", 0.1, True),
+        (True, "motif_file", 0.1, True),
+        (True, "motif_file", 7.5, True),
+        (True, "uniform", 0.1, True),
+        (True, "uniform", 0.1, False),
+        (True, "file", 7.5, False),
+    ],
+)
+def test_spec020_forward_tracks_match_fimo_5_5_7(
+    example, explicit_forward, background, pseudocount, has_motif_background,
+):
     binary = shutil.which("fimo")
     if binary is None or subprocess.check_output([binary, "--version"], text=True).strip() != "5.5.7":
         pytest.skip("The direct comparison requires FIMO 5.5.7 on PATH")
@@ -66,13 +79,38 @@ def test_spec020_forward_tracks_match_fimo_5_5_7(example, explicit_forward):
     flags = []
     if explicit_forward:
         flags = ["--binary", os.path.relpath(binary), "--reverse_complement", "false"]
+    if pseudocount != 0.1:
+        flags.extend(["--motif_pseudocount", str(pseudocount)])
+    fimo_background = "motif-file"
+    frequencies = dict.fromkeys("ACGT", 0.25)
+    if background == "uniform":
+        flags.extend(["--background", "uniform"])
+        fimo_background = "--uniform--"
+    if background == "file":
+        background_file = Path("background probabilities.txt")
+        background_file.write_text(
+            "# Zero order\nC 0.1002 # comment\nA 4.003e-1\nG 0.2001\nT 0.3001\n"
+        )
+        flags.extend(["--background", str(background_file)])
+        fimo_background = str(background_file.absolute())
+        frequencies = {"A": 0.4003, "C": 0.1002, "G": 0.2001, "T": 0.3001}
+    motif_file = Path("motif.meme")
+    if not has_motif_background:
+        motif_file.write_text(motif_file.read_text().replace(MOTIF_BACKGROUND, ""))
+    elif background == "uniform" or pseudocount != 0.1:
+        motif_file.write_text(motif_file.read_text().replace(
+            "A 0.25 C 0.25 G 0.25 T 0.25", "A 0.4 C 0.1 G 0.2 T 0.3",
+        ))
+        if background == "motif_file":
+            frequencies = {"A": 0.4, "C": 0.1, "G": 0.2, "T": 0.3}
     result = run_cli(*example, *flags)
     assert result.returncode == 0, result.stderr
     assert "FIMO 5.5.7" in result.stderr
 
     args = [
         os.path.abspath(binary), "--text", "--thresh", "1", "--bgfile",
-        "motif-file", "--motif-pseudo", "0.1", "--norc", "motif.meme", "candidate.fa",
+        fimo_background,
+        "--motif-pseudo", str(pseudocount), "--norc", "motif.meme", "candidate.fa",
     ]
     direct = subprocess.run(args, capture_output=True, text=True, check=True)
     rows = list(csv.DictReader(direct.stdout.strip().splitlines(), delimiter="\t"))
@@ -84,7 +122,8 @@ def test_spec020_forward_tracks_match_fimo_5_5_7(example, explicit_forward):
     assert score.shape == pvalue.shape == (1, 5)
     np.testing.assert_array_equal(score, [[*[float(row["score"]) for row in rows], np.nan, np.nan]])
     np.testing.assert_array_equal(pvalue, [[*[float(row["p-value"]) for row in rows], np.nan, np.nan]])
-    assert pvalue[0, 2] == 1
+    if pseudocount == 0.1:
+        assert pvalue[0, 2] == 1
 
     manifest = json.loads(Path("run.manifest.json").read_text())
     if explicit_forward:
@@ -93,10 +132,10 @@ def test_spec020_forward_tracks_match_fimo_5_5_7(example, explicit_forward):
         "format_version": 1,
         "fimo": {"version": "5.5.7", "argv": args},
         "background": {
-            "source": "motif_file",
-            "input_frequencies": {"A": 0.25, "C": 0.25, "G": 0.25, "T": 0.25},
+            "source": background,
+            "input_frequencies": frequencies,
         },
-        "motif_pseudocount": 0.1,
+        "motif_pseudocount": pseudocount,
         "strands": ["plus"],
         "sequence_length": 5,
         "sequence_ids_in_row_order": ["candidate_A"],
@@ -115,6 +154,15 @@ def test_spec020_forward_tracks_match_fimo_5_5_7(example, explicit_forward):
             },
         }],
     }
+
+
+def test_spec020_missing_motif_background_requests_explicit_selection(example):
+    motif_file = Path("motif.meme")
+    motif_file.write_text(motif_file.read_text().replace(MOTIF_BACKGROUND, ""))
+    result = run_cli(*example)
+    assert result.returncode != 0
+    assert "--background uniform" in result.stderr
+    assert not list(Path(".").glob("run.*"))
 
 
 @pytest.mark.parametrize("explicit_binary", [False, True])

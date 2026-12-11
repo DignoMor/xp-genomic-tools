@@ -21,13 +21,14 @@ _MATRIX_HEADER_RE = re.compile(
 
 
 class MemeMotif:
-    def __init__(self, file_path: str = None):
+    def __init__(self, file_path: str = None, *, require_background: bool = True):
         '''
         Initializes the MemeMotif object with the given file path.
 
         Keyword arguments:
         - file_path: Path to the MEME motif file. If None, 
         the object will be initialized as an empty MemeMotif object.
+        - require_background: Require declared frequencies when reading a file.
         '''
         self.file_path = file_path
         self.version = None
@@ -38,9 +39,9 @@ class MemeMotif:
         self.motif_info_dict = {}
 
         if file_path:
-            self._parse_meme_file(file_path)
+            self._parse_meme_file(file_path, require_background=require_background)
         
-    def _parse_meme_file(self, file_path: str):
+    def _parse_meme_file(self, file_path: str, *, require_background: bool):
         '''
         Parses the MEME motif file and extracts relevant information.
         Part of the initialization process.
@@ -97,18 +98,19 @@ class MemeMotif:
             raise ValueError(f"Malformed strands header: {line!r}.")
         self.strands = strand_parts[1:]
 
-        index, line = _next_nonempty(index + 1)
-        if line is None or not line.startswith("Background letter frequencies"):
+        background_index, line = _next_nonempty(index + 1)
+        if line is not None and line.startswith("Background letter frequencies"):
+            index, line = _next_nonempty(background_index + 1)
+            if line is None:
+                raise ValueError(
+                    "MEME file is missing the background frequency line."
+                )
+            self.bg_freq = self._parse_background_line(line, self.alphabet)
+        elif require_background:
             raise ValueError(
                 "MEME file is missing a required "
                 "'Background letter frequencies' header."
             )
-        index, line = _next_nonempty(index + 1)
-        if line is None:
-            raise ValueError(
-                "MEME file is missing the background frequency line."
-            )
-        self.bg_freq = self._parse_background_line(line, self.alphabet)
 
         index += 1
         while True:
@@ -433,7 +435,7 @@ class MemeMotif:
         Returns the background frequency used in the MEME motif file.
 
         Return: 
-        - A list of floats representing background frequencies (same order as alphabet).
+        - A list of frequencies in alphabet order, or None if unset.
         '''
         return self.bg_freq
     

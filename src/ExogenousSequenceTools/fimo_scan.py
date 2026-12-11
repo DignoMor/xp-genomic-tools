@@ -24,6 +24,14 @@ def set_parser(parser):
         "--reverse_complement", type=str2bool, default=False,
         help="Use false for a forward-only scan (default: false).",
     )
+    parser.add_argument(
+        "--background", default="motif_file",
+        help="Select motif_file (default), uniform, or a MEME background file path.",
+    )
+    parser.add_argument(
+        "--motif_pseudocount", type=float, default=0.1,
+        help="Finite nonnegative motif pseudocount passed to FIMO (default: 0.1).",
+    )
 
 
 _FIMO_COLUMNS = (
@@ -54,6 +62,40 @@ def _fimo_version(binary):
     if not version:
         raise RuntimeError(f"FIMO at {binary!r} returned an empty version.")
     return version
+
+
+def _fimo_background(selection, meme):
+    if selection == "uniform":
+        return "--uniform--", "uniform", dict.fromkeys("ACGT", 0.25)
+    if selection == "motif_file":
+        frequencies = meme.get_bg_freq()
+        if frequencies is None:
+            raise ValueError(
+                "The MEME motif file does not declare background frequencies. "
+                "Pass --background uniform or --background PATH."
+            )
+        return "motif-file", "motif_file", dict(zip("ACGT", frequencies))
+
+    path = Path(selection).absolute()
+    frequencies = {}
+    with path.open(encoding="utf-8") as background:
+        for line in background:
+            fields = line.partition("#")[0].split()
+            if not fields or fields[0] not in {"A", "C", "G", "T"}:
+                continue
+            base = fields[0]
+            if len(fields) != 2 or base in frequencies:
+                raise ValueError(f"Invalid --background record for {base} in {path}.")
+            try:
+                frequency = float(fields[1])
+            except ValueError as exc:
+                raise ValueError(f"Invalid --background frequency for {base} in {path}.") from exc
+            if not 0 <= frequency <= 1:
+                raise ValueError(f"Invalid --background frequency for {base} in {path}.")
+            frequencies[base] = frequency
+    if frequencies.keys() != {"A", "C", "G", "T"}:
+        raise ValueError(f"--background file {path} must declare frequencies for A, C, G and T.")
+    return str(path), "file", frequencies
 
 
 def _scan_fimo(argv, sequence_rows, motif_widths, shape):
@@ -131,6 +173,9 @@ def _collect_tracks(rows, sequence_rows, motif_widths, shape):
 def main(args):
     if args.reverse_complement:
         raise ValueError("fimo_scan currently requires --reverse_complement false.")
+    motif_pseudocount = args.motif_pseudocount
+    if not math.isfinite(motif_pseudocount) or motif_pseudocount < 0:
+        raise ValueError("--motif_pseudocount must be finite and nonnegative.")
 
     collection = ExogenousSequences(args.fasta)
     sequence_ids = collection.get_sequence_ids().tolist()
@@ -142,7 +187,7 @@ def main(args):
     sequence_length = lengths.pop()
     shape = (len(sequence_ids), sequence_length)
 
-    meme = MemeMotif(args.motif_file)
+    meme = MemeMotif(args.motif_file, require_background=False)
     if meme.get_alphabet() != "ACGT":
         raise ValueError("fimo_scan requires a DNA MEME motif file (ALPHABET=ACGT).")
     motifs = {motif: meme.get_motif_length(motif) for motif in meme.get_motif_list()}
@@ -151,12 +196,12 @@ def main(args):
     if any("/" in motif or "\\" in motif for motif in motifs):
         raise ValueError("MEME motif IDs must not contain path separators.")
 
+    background_arg, background_source, input_frequencies = _fimo_background(args.background, meme)
     binary = _fimo_executable(args.binary)
     version = _fimo_version(binary)
     print(f"FIMO {version}", file=sys.stderr)
-    motif_pseudocount = 0.1
     argv = [
-        binary, "--text", "--thresh", "1", "--bgfile", "motif-file",
+        binary, "--text", "--thresh", "1", "--bgfile", background_arg,
         "--motif-pseudo", str(motif_pseudocount), "--norc", args.motif_file, args.fasta,
     ]
     tracks, observed = _scan_fimo(
@@ -168,8 +213,8 @@ def main(args):
         "format_version": 1,
         "fimo": {"version": version, "argv": argv},
         "background": {
-            "source": "motif_file",
-            "input_frequencies": dict(zip(meme.get_alphabet(), meme.get_bg_freq())),
+            "source": background_source,
+            "input_frequencies": input_frequencies,
         },
         "motif_pseudocount": motif_pseudocount,
         "strands": ["plus"],
