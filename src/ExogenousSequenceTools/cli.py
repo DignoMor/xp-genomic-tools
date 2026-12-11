@@ -7,6 +7,7 @@ from .SignalTrack import SignalTrack
 from .Mutagenesis import Mutagenesis
 from .Motif import Motif
 from .OneHot import OneHot
+from . import fimo_scan
 
 
 class ExogenousSequenceTools:
@@ -44,6 +45,11 @@ class ExogenousSequenceTools:
                                                    )
         Motif.set_parser_motif_search(parser_motif_search)
 
+        parser_fimo_scan = subparsers.add_parser(
+            "fimo_scan", help="Export FIMO scores and p-values as positional tracks.",
+        )
+        fimo_scan.set_parser(parser_fimo_scan)
+
         parser_onehot = subparsers.add_parser("onehot",
                                               help="One-hot encode exogenous sequences.",
                                               )
@@ -61,6 +67,8 @@ class ExogenousSequenceTools:
             SignalTrack.gen_track_main(args)
         elif args.subcommand == "motif_search":
             Motif.motif_search_main(args)
+        elif args.subcommand == "fimo_scan":
+            fimo_scan.main(args)
         elif args.subcommand == "print_stat":
             SignalTrack.print_stat_main(args)
         elif args.subcommand == "onehot":

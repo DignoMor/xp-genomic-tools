@@ -15,6 +15,7 @@ EXPECTED_SUBCOMMANDS = {
     "track_dim_reduction",
     "print_stat",
     "motif_search",
+    "fimo_scan",
     "onehot",
 }
 
